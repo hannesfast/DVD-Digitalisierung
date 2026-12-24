@@ -9,6 +9,7 @@ Ablauf je Disc:
  4. Wurde eine Disc nur mit Lücken gelesen, kann man sie reinigen und noch einmal einlegen; ist das Ergebnis besser,
     ersetzt es die alte Fassung. Sonst wird nichts mit früheren Discs verglichen.
 Mehrere angeschlossene Laufwerke werden parallel genutzt.
+USB-Sticks, externe Platten und Ordner mit einer oder mehreren Aufnahmen liest usb_einlesen.py ein.
 
 Gestartet wird es über "DVD digitalisieren.command"; das installiert beim ersten Mal, was fehlt.
 
@@ -26,6 +27,7 @@ Zeitzählung wieder bei null. PSFix verschiebt jede Zelle exakt auf ihre Positio
 IFO-Datei; dadurch stimmen Länge, Kapitel und Lippensynchronität auf das Bild genau.
 """
 import csv, fcntl, glob, hashlib, json, os, plistlib, re, select, shutil, struct, subprocess, sys, threading, time
+import alte_aufnahmen
 
 BASIS = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))     # der Ordner, in dem das Programm liegt
 ROOT = os.path.join(BASIS, "Protokolle")                        # Protokolle, Listen und Zwischenstände
@@ -34,12 +36,20 @@ ZIEL_DIR = os.path.join(BASIS, "Output")                        # hier landen di
 # Seit 2026-12-21 "faster" mit CRF 22 statt "veryfast" mit CRF 21: Test mit 112 s VOB ergab gleiche Größe (46,9 statt
 # 47,6 MB) bei besserer Qualität (VMAF 88,9 statt 86,9); 9 s statt 7 s, also weit schneller als das Laufwerk liest.
 VIDEO = ["-c:v", "libx264", "-preset", "faster", "-crf", "22", "-pix_fmt", "yuv420p"]
+# Hardware-Kodierer des Macs für alles andere, was erst nach dem Lesen umgewandelt wird (Daten-Discs, DVD-VR, einzelne
+# Videos auf USB-Sticks).
+# Messung 2026-12-24 (M4, erzeugtes PAL-Video mit Rauschen): 18,4-fache statt 11,5-fache Echtzeit, VMAF 94,4 statt 91,1,
+# Dateien ca. 24 % größer. DVD-Video bleibt bei VIDEO: Dort bremst das Laufwerk, und Vorder- und Rückseite passen nur
+# zusammen, wenn beide gleich kodiert sind. Seit 2026-12-24 nutzen auch VOB vom USB-Stick VIDEO: Bei drei echten
+# Videokassetten waren die Dateien damit 22 bis 45 % kleiner (SSIM höchstens 0,007 niedriger); mit HARDWARE waren die MP4
+# wegen des Bandrauschens größer als die VOB
+HARDWARE = ["-c:v", "h264_videotoolbox", "-q:v", "60", "-pix_fmt", "yuv420p"]
 FILTER = "bwdif=mode=send_field:parity=auto:deint=all,hqdn3d=1.5:1.5:4:4"
 AUDIO = ["-af", "aresample=async=1:first_pts=0", "-c:a", "aac_at", "-b:a", "192k"]
 ORIGINALE_BEHALTEN = True        # VOB/IFO-Dateien (verlustfreie Kopie der Disc) mit ablegen
 VIDEO_EXT = r"\.(vob|vro|mts|m2ts|mod|tod|mpg|mpeg|mp4|m4v|mov|avi|mkv|3gp|wmv)$"
 INDEX_EXT = r"\.(vob|vro|mts|m2ts|mod|tod|mpg|mpeg)$"
-os.environ["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + os.environ.get("PATH", "")
+os.environ["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/opt/local/bin:" + os.environ.get("PATH", "")
 LOG = os.path.join(ROOT, "protokoll.txt")
 ZUORDNUNG = os.path.join(ROOT, "zuordnung_original_mp4.csv")   # welche MP4 aus welchem Original entstand
 LESEFEHLER = os.path.join(ROOT, "lesefehler.json")   # Ordner von Discs, die mit unlesbaren Stellen gesichert wurden
@@ -52,7 +62,7 @@ status = {}                      # Schlüssel -> Text für die Statuszeile
 # ---------------------------------------------------------------- Anzeige
 def zeile():
     teile = [v for _, v in sorted(status.items())]
-    t = "  |  ".join(teile) if teile else "Warte auf eine DVD ..."
+    t = "  |  ".join(teile) if teile else "Warte auf eine DVD oder einen USB-Stick (Eingabetaste: Auswahl) ..."
     breite = shutil.get_terminal_size((120, 20)).columns - 1
     return t[:breite]
 
@@ -727,30 +737,75 @@ def originale(ordner):
                   for w, _, ds in os.walk(disc) for d in ds)
 
 
-def ablegen(ordner, name, datum, schluessel):
-    if not os.path.isdir(ZIEL_DIR):
-        return None
+def ziel_bereit(schluessel=None):
+    os.makedirs(ZIEL_DIR, exist_ok=True)      # falls der Ordner Output inzwischen gelöscht wurde
+
+
+AUFTRAG = "ablage.json"           # liegt im fertig umgewandelten Ordner, bis alles am Ziel ist
+
+
+def ablegen(ordner, m, schluessel):
+    """Legt einen fertig umgewandelten Ordner ans Ziel, trägt ihn in die Listen ein und löscht ihn auf dem Mac. Gibt den
+    Zielordner zurück. m: name, datum, paare [(Original auf der Disc, MP4-Name oder "", Hinweis)], schlecht (unlesbare
+    Bytes oder None). m steht auch in ablage.json; wird das Programm vorher beendet, macht der nächste Start dort weiter."""
+    def merken():
+        with open(os.path.join(ordner, AUFTRAG + ".tmp"), "w", encoding="utf-8") as f:
+            json.dump(m, f, ensure_ascii=False, indent=1)
+        os.replace(os.path.join(ordner, AUFTRAG + ".tmp"), os.path.join(ordner, AUFTRAG))
     mp4s = sorted(glob.glob(os.path.join(glob.escape(ordner), "*.mp4")))
-    if not mp4s:      # Schutz: ohne MP4 nichts in den Ordner Output legen, denn danach wird der lokale Ordner gelöscht
+    if not mp4s:      # Schutz: ohne MP4 nichts ablegen, denn danach wird der lokale Ordner gelöscht
         raise RuntimeError("keine MP4 im Arbeitsordner gefunden")
+    merken()
+    ziel_bereit(schluessel)
     dateien = [(p, os.path.basename(p)) for p in mp4s] + (originale(ordner) if ORIGINALE_BEHALTEN else [])
     gesamt, erledigt = sum(os.path.getsize(p) for p, _ in dateien), [0]
-    with lock:        # zwei Laufwerke mit gleichem Namen dürfen nicht denselben Ordner bekommen
-        ziel = ziel_ordner(name, datum)
-        os.makedirs(ziel)
+    if not (m.get("ziel") and os.path.isdir(m["ziel"])):
+        with lock:    # zwei Laufwerke mit gleichem Namen dürfen nicht denselben Ordner bekommen
+            m["ziel"] = ziel_ordner(m["name"], m["datum"])
+            os.makedirs(m["ziel"])
+        merken()
+    ziel = m["ziel"]
 
     def fs(n):
         erledigt[0] += n
-        status[schluessel] = "%s: Speichere im Ordner Output %d %%" % (name[:30], 100 * erledigt[0] / max(gesamt, 1))
+        status[schluessel] = "%s: Speichere im Ordner Output %d %%" % (m["name"][:30], 100 * erledigt[0] / max(gesamt, 1))
     for p, rel in dateien:
         z = os.path.join(ziel, rel)
+        if os.path.exists(z) and os.path.getsize(z) == os.path.getsize(p):     # vom vorigen Versuch
+            fs(os.path.getsize(p))
+            continue
         os.makedirs(os.path.dirname(z), exist_ok=True)
         kopiere_sicher(p, z, fs)
     with lock:
         for p, rel in dateien:
-            if ins_register(os.path.join(ziel, rel)):
-                luecken_index.setdefault((os.path.getsize(p), kopf_hash(p)), set()).add(os.path.dirname(os.path.join(ziel, rel)))
+            z = os.path.join(ziel, rel)
+            if ins_register(z):
+                luecken_index.setdefault((os.path.getsize(p), kopf_hash(p)), set()).add(os.path.dirname(z))
+    if m.get("schlecht") is not None:
+        lesefehler_setzen(ziel, m["schlecht"])     # merken, damit ein erneutes Einlegen neu liest
+    zeilen = []
+    for v, mp4, h in m["paare"]:
+        o, z = os.path.join(ziel, ablage_rel(v)), os.path.join(ziel, mp4) if mp4 else ""
+        zeilen.append(("OK" if mp4 else "Fehler", o if os.path.exists(o) else z, z, h))
+    zuordnung(zeilen)
+    shutil.rmtree(ordner, ignore_errors=True)
     return ziel
+
+
+def liegengebliebenes(ordner):
+    """Legt beim Start ab, was beim letzten Mal schon umgewandelt, aber noch nicht am Ziel war."""
+    for o in ordner:
+        name = os.path.basename(o)
+        try:
+            with open(os.path.join(o, AUFTRAG), encoding="utf-8") as f:
+                m = json.load(f)
+            melde("\"%s\" war noch nicht abgelegt, das wird jetzt nachgeholt." % name)
+            ziel = ablegen(o, m, "3rest")
+            melde("FERTIG: \"%s\" liegt jetzt in \"%s\"." % (name, ziel.replace(ZIEL_DIR + "/", "")) + m.get("warnung", ""))
+        except Exception as e:
+            melde("PROBLEM beim Nachholen von \"%s\": %s. Der nächste Start versucht es wieder." % (name, e) + code("Nachholen %s: %s" % (o, e)))
+        finally:
+            status.pop("3rest", None)
 
 
 # ---------------------------------------------------------------- DVD-Struktur
@@ -905,14 +960,22 @@ def dauer(p):
         return 0.0
 
 
-def ffmpeg_start(eingang, kapitel, ziel, pipe, filtr=FILTER, zeit=None):
+def kodierer():
+    """HARDWARE, wenn dieser Mac das mit fester Qualität kann (Apple-Chips), sonst VIDEO."""
+    if not hasattr(kodierer, "wahl"):
+        r = sh(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=720x576:d=0.2"] + HARDWARE + ["-f", "null", "-"])
+        kodierer.wahl = VIDEO if r.returncode else HARDWARE
+    return kodierer.wahl
+
+
+def ffmpeg_start(eingang, kapitel, ziel, pipe, filtr=FILTER, zeit=None, video=VIDEO):
     cmd = ["ffmpeg", "-hide_banner"] + ([] if pipe else ["-nostdin"]) + ["-v", "error", "-y",
            "-fflags", "+genpts+discardcorrupt", "-err_detect", "ignore_err"]
     cmd += (["-f", "mpeg", "-analyzeduration", "20M", "-probesize", "20M", "-i", "pipe:0"] if pipe else
             ["-analyzeduration", "100M", "-probesize", "100M", "-i", eingang])
     if kapitel:
         cmd += ["-i", kapitel, "-map_chapters", "1"]
-    cmd += ["-map", "0:v:0", "-map", "0:a:0?"] + (["-vf", filtr] if filtr else []) + VIDEO + AUDIO
+    cmd += ["-map", "0:v:0", "-map", "0:a:0?"] + (["-vf", filtr] if filtr else []) + video + AUDIO
     if zeit:      # Aufnahmedatum (Datum der Datei auf der Disc), damit Fotos-Apps die MP4 richtig einsortieren
         cmd += ["-metadata", "creation_time=" + time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(zeit))]
     cmd += ["-progress", "pipe:2", "-nostats", "-movflags", "+faststart", ziel]
@@ -961,6 +1024,8 @@ class Titel:
     def __init__(self, dateien, ifo, ziel, zeit=None):
         self.dateien, self.ifo, self.ziel, self.zeit = dateien, ifo, ziel, zeit
         self.zellen, self.kapitel, self.soll = None, None, 0
+        self.video = VIDEO           # oder HARDWARE, siehe kodierer()
+        self.zu_kurz = ""            # "nur 1:44 statt 56:22 min", siehe nachtraeglich_umwandeln()
         if ifo:
             try:
                 self.zellen, kap, self.soll = ifo_lesen(ifo)
@@ -968,6 +1033,12 @@ class Titel:
                 kapitel_datei(kap, self.soll, self.kapitel)
             except Exception:
                 self.zellen = None
+
+
+def warnung(t):
+    """Satz für die Meldung FERTIG, wenn ein Titel kürzer ist als im Inhaltsverzeichnis der DVD, sonst leer."""
+    return (" ACHTUNG: %s ist wahrscheinlich unvollständig, %s. Bitte prüfen, ob alle VOB-Dateien ganz vorhanden sind."
+            % (os.path.basename(t.ziel), t.zu_kurz)) if t.zu_kurz else ""
 
 
 def titel_bilden(ordner, art, videos, name, zeit=None):
@@ -987,6 +1058,8 @@ def titel_bilden(ordner, art, videos, name, zeit=None):
     for k, (dat, ifo) in enumerate(gruppen):
         ziel = os.path.join(ordner, name + (" - Teil %d" % (k + 1) if len(gruppen) > 1 else "") + ".mp4")
         out.append(Titel(dat, ifo, ziel, zeit))
+        if art != "DVD-Video":
+            out[-1].video = kodierer()
     return out
 
 
@@ -1000,11 +1073,12 @@ def nachtraeglich_umwandeln(t, schluessel, text):
         versuche.append("psfix ohne IFO")    # falls die IFO nicht zu den VOB-Dateien passt
     versuche.append("direkt")
     fehler, bezug = "", t.soll               # bezug: Länge, mit der das Ergebnis verglichen wird
+    fehlt, t.zu_kurz = 0, ""
     for art in versuche:
         fx = None
         if art.startswith("psfix"):
             mit_ifo = art == "psfix"
-            p = ffmpeg_start(None, t.kapitel if mit_ifo else None, t.ziel, pipe=True, zeit=t.zeit)
+            p = ffmpeg_start(None, t.kapitel if mit_ifo else None, t.ziel, pipe=True, zeit=t.zeit, video=t.video)
             fx = PSFix(t.zellen if mit_ifo else None)
             soll = t.soll if mit_ifo else 0
 
@@ -1029,12 +1103,16 @@ def nachtraeglich_umwandeln(t, schluessel, text):
                      "-of", "csv=p=0", t.dateien[0]]).stdout.strip()
             fo = (fo.splitlines() or [""])[0]           # bei MTS steht die Spur doppelt in der Ausgabe
             filtr = FILTER if fo in ("tt", "bb", "tb", "bt") or quelle.upper().endswith((".VOB", ".VRO")) else None
-            p = ffmpeg_start(quelle, t.kapitel if t.zellen else None, t.ziel, pipe=False, filtr=filtr, zeit=t.zeit)
+            p = ffmpeg_start(quelle, t.kapitel if t.zellen else None, t.ziel, pipe=False, filtr=filtr, zeit=t.zeit, video=t.video)
         rc, fehler = ffmpeg_ende(p, schluessel, text, soll or dauer(t.dateien[0]) * len(t.dateien))
         if fx is not None and not soll:
             soll = fx.dauer
             bezug = bezug or soll
+        fehlt = fx.fehlt if fx is not None else fehlt      # unlesbare Stellen sind schon gemeldet
         ok, ist = pruefen(t.ziel, soll, fx.fehlt if fx is not None else 0)
+        # Ohne IFO gilt auch eine abgeschnittene VOB als in Ordnung, deshalb hier mit der Länge laut IFO vergleichen
+        t.zu_kurz = ("nur %s statt %s min" % (mmss(ist), mmss(t.soll))
+                     if t.soll and ist < t.soll - fehlt - max(2.0, t.soll * 0.01) else "")
         if rc == 0 and ok:
             return True, ""
         # Letzter Versuch: eine kleine Abweichung wird mit Hinweis angenommen. Fehlt mehr als ein Zehntel, ist die
@@ -1045,6 +1123,10 @@ def nachtraeglich_umwandeln(t, schluessel, text):
             return True, ""
         melde("Umwandlung (%s) von %s nicht in Ordnung, Länge %s statt %s. %s"
               % (art, os.path.basename(t.ziel), mmss(ist), mmss(soll), fehler))
+    if t.video is HARDWARE:
+        melde("Neuer Versuch ohne den Hardware-Kodierer ...")
+        t.video = VIDEO
+        return nachtraeglich_umwandeln(t, schluessel, text)
     return False, fehler
 
 
@@ -2010,6 +2092,7 @@ def _disc_erkennen(lw, typ, dev):
     if not art:       # kein Dateisystem oder keine Videos: leer, nicht finalisiert oder Daten ohne Video
         roh = nicht_finalisiert_lesen(lw, dev, typ)
         if not roh:
+            alte_aufnahmen.nur_alte(lw, dev, typ)
             return auswerfen(lw, dev)
         mp = roh
         art, alle, videos = disc_inhalt(mp)
@@ -2105,6 +2188,7 @@ def _disc_bearbeiten(lw, dev, sl, mp, art, alle, videos, roh):
         spaet = [p for p in roh_plan.get(roh, ()) if p not in videos]      # Menüs: erst nach den Videos lesen
         klein = [p for p in alle if p not in videos and p not in spaet]
         schlecht = 0
+        belegt = alte_aufnahmen.belegt_von(lw, mp, roh_plan.get(roh))      # None: keine Suche nach alten Aufnahmen
         if not roh:
             leser = direkt_start(lw, dev, mp, alle)
         for rel in klein:
@@ -2157,6 +2241,11 @@ def _disc_bearbeiten(lw, dev, sl, mp, art, alle, videos, roh):
             elif rohf is not None:
                 os.close(rohf)
         dt = time.time() - t0
+        if belegt is not None:
+            def name_alt():
+                frage.join()
+                return (ergebnis.get("name") or "DVD ohne Datum") + " - alte Aufnahme"
+            alte_aufnahmen.retten(lw, dev, belegt, name_alt)
         melde("DVD gelesen in %s min (%.1f MB/s). Sie wird ausgeworfen, die nächste kann hinein." % (
             mmss(dt), groesse / 1e6 / max(dt, 1)), lw)
         if schlecht:
@@ -2205,7 +2294,7 @@ def _abschliessen(lw, ordner, art, videos, titel, stroeme, frage, ergebnis, datu
     status[sl] = "Warte auf den Namen der DVD ..."
     frage.join()
     name = ergebnis.get("name") or "DVD %s" % (datum or "ohne Datum")
-    kurz = name[:30]
+    kurz, ziel_lokal = name[:30], ordner
     try:
         status[sl] = "%s: Umwandlung wird abgeschlossen ..." % kurz
         ok_alle, ergebnisse, ergaenzt = True, [], set()
@@ -2260,6 +2349,8 @@ def _abschliessen(lw, ordner, art, videos, titel, stroeme, frage, ergebnis, datu
                   "Protokolle > %s." % (name, os.path.basename(ziel_lokal)) + c)
             hinweis("Problem bei: " + name + "." + c)
             return
+        if ergebnis.get("ersetzen") or ergebnis.get("rueckseite"):
+            ziel_bereit(sl)
         if ergebnis.get("ersetzen"):
             alt_ordner, alt_unlesbar, seite_b = ergebnis["ersetzen"]
             if schlecht >= alt_unlesbar:
@@ -2302,24 +2393,15 @@ def _abschliessen(lw, ordner, art, videos, titel, stroeme, frage, ergebnis, datu
             for p in glob.glob(os.path.join(glob.escape(ziel_lokal), "*.mp4")):
                 os.replace(p, os.path.join(ziel_lokal, os.path.basename(p)[:-4] + " - Seite B.mp4"))
             paare = [(v, m[:-4] + " - Seite B.mp4" if m else m) for v, m in paare]
-        ziel = ablegen(ziel_lokal, name, datum, sl)
-        if ziel and not ergebnis.get("rueckseite"):
-            lesefehler_setzen(ziel, schlecht)          # merken, damit ein erneutes Einlegen neu liest
-        zuordnung([("OK", os.path.join(ziel, ablage_rel(v)) if ziel else os.path.join(ziel_lokal, "disc", v),
-                    os.path.join(ziel or ziel_lokal, m), "" if ziel else "Ordner Output fehlt")
-                   for v, m in paare])
-        if ziel:
-            eintrag.update(ordner=ziel, ok=True, mp4s=sorted(glob.glob(os.path.join(glob.escape(ziel), "*.mp4"))))
-            shutil.rmtree(ziel_lokal, ignore_errors=True)
-            melde("FERTIG: \"%s\" liegt jetzt im Ordner Output in \"%s\"." % (name, ziel.replace(ZIEL_DIR + "/", "")))
-            hinweis("Fertig: " + name)
-        else:
-            eintrag.update(ordner=ziel_lokal, ok=True, mp4s=sorted(glob.glob(os.path.join(glob.escape(ziel_lokal), "*.mp4"))))
-            melde("FERTIG: \"%s\" liegt im Ordner Protokolle, weil der Ordner Output fehlt." % name)
-            hinweis("Fertig: " + name)
+        ziel = ablegen(ziel_lokal, {"name": name, "datum": datum, "paare": [(v, m, "") for v, m in paare],
+                                    "schlecht": None if ergebnis.get("rueckseite") else schlecht}, sl)
+        eintrag.update(ordner=ziel, ok=True, mp4s=sorted(glob.glob(os.path.join(glob.escape(ziel), "*.mp4"))))
+        melde("FERTIG: \"%s\" liegt jetzt im Ordner Output in \"%s\"." % (name, ziel.replace(ZIEL_DIR + "/", "")))
+        hinweis("Fertig: " + name)
     except Exception as e:
         c = code("Ausnahme bei %s: %s" % (name, e))
-        melde("PROBLEM bei \"%s\": %s. Die Dateien bleiben im Ordner Protokolle." % (name, e) + c)
+        melde("PROBLEM bei \"%s\": %s. Die Dateien bleiben auf dem Mac in %s.%s" % (name, e, ziel_lokal, (
+            " Der nächste Start versucht das Ablegen noch einmal." if os.path.exists(os.path.join(ziel_lokal, AUFTRAG)) else "")) + c)
         hinweis("Problem bei: " + name + "." + c)
     finally:
         status.pop(sl, None)
@@ -2747,7 +2829,7 @@ def video_mp4(src, tmp, sl, text):
         if ist > 0 and abs(ist - info["dauer"]) < max(2, info["dauer"] * 0.02):
             return "umgepackt"
     job = {"quellen": [src], "info": info, "mtime": os.path.getmtime(src)}
-    _, h = vu.video_umwandeln(job, tmp, sl, text, False)
+    _, h = vu.video_umwandeln(job, tmp, sl, text, kodierer() is HARDWARE)
     return h or "neu kodiert"
 
 
@@ -2970,11 +3052,7 @@ def daten_abschliessen(lw, arbeit, label, neu, ziele, defekt, fehler, erg, th, z
             except Exception as e:
                 fehler.append("%s: %s" % (rel, str(e)[-200:]))
                 ablage.append((src, ORIGINALE, os.path.basename(rel), rel, "nur Original, Umwandlung fehlgeschlagen", n))
-        if not os.path.isdir(ZIEL_DIR):
-            c = code("Ordner Output fehlt, Dateien in %s" % arbeit)
-            melde("Der Ordner Output fehlt. Die Dateien bleiben in \"%s\"." % arbeit + c, lw)
-            hinweis("Ordner Output fehlt, Dateien liegen im Arbeitsordner." + c)
-            return
+        ziel_bereit(sj)
         neuer = None
         frei = [r for r in neu if r not in ziele]
         if frei:
@@ -3097,7 +3175,8 @@ def main():
     os.makedirs(ZIEL_DIR, exist_ok=True)
     os.makedirs(ROOT, exist_ok=True)
     sys.stdout.write("\x1b]0;DVD-Digitalisierung\x07")
-    print("DVD-Digitalisierung\n===================\nDVD einlegen, Namen eingeben, fertig. Das Fenster offen lassen.\n"
+    print("DVD-Digitalisierung\n===================\nDVD einlegen oder USB-Stick anstecken, Namen eingeben, fertig. "
+          "Das Fenster offen lassen.\nDie Eingabetaste öffnet die Auswahl des Laufwerks.\n"
           "Ergebnis: MP4 und Originaldateien im Ordner Output neben dem Programm.\n")
     global sperre
     sperre = open(os.path.join(ROOT, ".dvd_digitalisieren.lock"), "w")
@@ -3112,14 +3191,22 @@ def main():
     subprocess.Popen(["caffeinate", "-i", "-m", "-s", "-w", str(os.getpid())])
     for alt in glob.glob(os.path.join(ROOT, "_in_arbeit_*")):
         shutil.rmtree(alt, ignore_errors=True)
+    rest = [os.path.dirname(f) for f in glob.glob(os.path.join(glob.escape(ROOT), "*", AUFTRAG))]
+    if rest:
+        nacharbeit.append(threading.Thread(target=liegengebliebenes, args=(rest,), daemon=True))
+        nacharbeit[-1].start()
     threading.Thread(target=anzeige_schleife, daemon=True).start()
     threading.Thread(target=laufwerk_waechter, daemon=True).start()
     threading.Thread(target=index_bauen, daemon=True).start()
+    import usb_einlesen as usb       # Auswahl der Quelle, USB-Sticks und Ordner
+    usb.einrichten(sys.modules[__name__])
+    alte_aufnahmen.einrichten(sys.modules[__name__])
+    usb.start()
     gestartet, gewarnt = set(), False
     while True:
-        lw = laufwerke()
-        if not lw and not gestartet and not gewarnt:
-            melde("Kein DVD-Laufwerk gefunden. Bitte das Laufwerk anschließen.")
+        lw = laufwerke() if usb.dvd_an.is_set() else []     # erst lesen, wenn das DVD-Laufwerk gewählt ist
+        if usb.dvd_an.is_set() and not lw and not gestartet and not gewarnt:
+            melde("Kein DVD-Laufwerk gefunden. Bitte ein DVD-Laufwerk oder einen USB-Stick anschließen.")
             gewarnt = True
         for d in lw:
             if d not in gestartet:
